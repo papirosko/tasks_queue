@@ -1,3 +1,4 @@
+import { AsyncResource } from "node:async_hooks";
 import { option, Option } from "scats";
 import log4js from "log4js";
 import { ScheduledTask } from "./tasks-model.js";
@@ -50,8 +51,14 @@ export interface TasksPipelineState {
  * Tasks are processed concurrently, with a limit on the maximum number of concurrently running tasks.
  */
 export class TasksPipeline {
+  // AsyncLocalStorage from a caller (for example an open transaction) must not leak into pool loops or tasks.
+  private readonly runDetached = AsyncResource.bind(
+    <T>(fn: () => T): T => fn(),
+  );
   private tasksInProcess = 0;
   private loopRunning = false;
+  // a wake-up that arrived while a loop was running; the loop polls once more instead of losing it
+  private loopRequested = false;
   private nextLoopTime = 0;
   private periodicTaskFetcher: NodeJS.Timeout | null = null;
   private stopRequested = false;
@@ -91,7 +98,7 @@ export class TasksPipeline {
         if (!this.periodicTaskFetcher) {
           this.nextLoopTime = this.nowMs() + sleepInterval;
           this.periodicTaskFetcher = setTimeout(
-            () => this.loopTimer(),
+            () => this.runDetached(() => this.loopTimer()),
             Math.min(this.loopInterval, sleepInterval),
           );
         }
@@ -107,7 +114,10 @@ export class TasksPipeline {
     option(this.periodicTaskFetcher).foreach((t) => clearTimeout(t));
 
     this.nextLoopTime = this.nowMs() + 1;
-    this.periodicTaskFetcher = setTimeout(() => this.loopTimer(), 1);
+    this.periodicTaskFetcher = setTimeout(
+      () => this.runDetached(() => this.loopTimer()),
+      1,
+    );
   }
 
   async runOnce(): Promise<void> {
@@ -147,11 +157,19 @@ export class TasksPipeline {
   }
 
   /**
-   * Triggers the polling loop immediately if it is not already running.
+   * Triggers the polling loop immediately.
+   *
+   * If a loop is already running, it polls once more after it finishes, so a task
+   * scheduled while the loop was busy is not left waiting for `loopInterval`.
    */
   triggerLoop() {
-    if (!this.loopRunning && !this.stopRequested) {
-      setTimeout(() => this.loop(), 1);
+    if (this.stopRequested) {
+      return;
+    }
+    if (this.loopRunning) {
+      this.loopRequested = true;
+    } else {
+      setTimeout(() => this.runDetached(() => this.loop()), 1);
     }
   }
 
@@ -161,9 +179,14 @@ export class TasksPipeline {
    */
   private async loop() {
     if (this.loopRunning || this.stopRequested) {
+      // the running loop may have already polled, so ask it to poll again when it finishes
+      if (this.loopRunning && !this.stopRequested) {
+        this.loopRequested = true;
+      }
       return this.loopInterval;
     }
     this.loopRunning = true;
+    this.loopRequested = false;
     this.loopStartedAt = this.nowMs();
     this.lastPollStartedAt = this.loopStartedAt;
     MetricsService.counter(
@@ -199,6 +222,11 @@ export class TasksPipeline {
       ).inc();
     }
 
+    if (this.loopRequested && !this.stopRequested) {
+      this.loopRequested = false;
+      setImmediate(() => this.runDetached(() => this.loop()));
+    }
+
     const nextTriggerTime = this.nowMs() + sleepInterval;
     if (this.periodicTaskFetcher && this.nextLoopTime > nextTriggerTime) {
       logger.trace(
@@ -207,7 +235,7 @@ export class TasksPipeline {
       clearTimeout(this.periodicTaskFetcher);
       this.nextLoopTime = nextTriggerTime;
       this.periodicTaskFetcher = setTimeout(
-        () => this.loopTimer(),
+        () => this.runDetached(() => this.loopTimer()),
         Math.min(this.loopInterval, sleepInterval),
       );
     }
@@ -228,7 +256,7 @@ export class TasksPipeline {
           return PipelineNextOperationFactory.sleep(this.loopInterval);
         }
         this.tasksInProcess++;
-        setImmediate(() => this.processTaskInLoop(t));
+        setImmediate(() => this.runDetached(() => this.processTaskInLoop(t)));
         return this.tasksInProcess < this.maxConcurrentTasks
           ? PipelineNextOperationFactory.pollNext
           : PipelineNextOperationFactory.sleep(this.loopInterval);
@@ -271,7 +299,7 @@ export class TasksPipeline {
       logger.debug(
         `Finished working with task ${t.id} in queue ${t.queue} (active ${this.tasksInProcess} of ${this.maxConcurrentTasks})`,
       );
-      setImmediate(() => this.loop());
+      setImmediate(() => this.runDetached(() => this.loop()));
     }
   }
 

@@ -1,4 +1,16 @@
 import type { Option } from "scats";
+import type pg from "pg";
+
+/**
+ * Options for scheduling a task through a caller-owned database transaction.
+ */
+export interface ScheduleOptions {
+  /**
+   * When set, the task row is written through this client, so it is part of the caller's open transaction.
+   * The pool is not notified; call `notifyQueue` after commit.
+   */
+  client?: pg.ClientBase;
+}
 
 /**
  * Persistent lifecycle states of a task row.

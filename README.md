@@ -345,6 +345,30 @@ await tasks.schedule({
 });
 ```
 
+## Scheduling inside a caller transaction
+
+Pass a caller-owned `pg` client to persist the task row in your transaction. The queue is not notified until you call `notifyQueue` after commit:
+
+```ts
+const client = await pool.connect();
+try {
+  await client.query("BEGIN");
+  await tasks.schedule(
+    { queue: "send-email", payload: { emailId: 123 } },
+    { client },
+  );
+  await client.query("COMMIT");
+  tasks.notifyQueue("send-email");
+} catch (error) {
+  await client.query("ROLLBACK");
+  throw error;
+} finally {
+  client.release();
+}
+```
+
+Calling `notifyQueue` before commit makes the pool poll before the row is visible, then sleep for its configured loop interval. Pool loops no longer inherit the caller's `AsyncLocalStorage` context, so worker tasks do not accidentally join a scheduling caller's transaction.
+
 ### Retry and timeout policy
 
 ```ts

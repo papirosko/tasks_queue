@@ -3,6 +3,7 @@ import { none, some } from "scats";
 import { TasksPipeline } from "../src/tasks-pipeline.js";
 import type { ScheduledTask } from "../src/tasks-model.js";
 import { MetricsService } from "application-metrics";
+import { AsyncLocalStorage } from "node:async_hooks";
 
 const createTask = (id: number): ScheduledTask => ({
   id,
@@ -149,6 +150,69 @@ describe("TasksPipeline", () => {
     await jest.runOnlyPendingTimersAsync();
 
     expect(pollNextTask).toHaveBeenCalled();
+    await pipeline.stop();
+  });
+
+  // A wake-up that arrives while the loop is polling must not be lost until loopInterval.
+  it("polls again when triggered while a loop is running", async () => {
+    jest.useRealTimers();
+    const firstPoll = createDeferred<void>();
+    const releaseFirstPoll = createDeferred<void>();
+    let pollCount = 0;
+    const pollNextTask = jest.fn(async () => {
+      pollCount += 1;
+      if (pollCount === 1) {
+        firstPoll.resolve();
+        await releaseFirstPoll.promise;
+      }
+      return none;
+    });
+    const pipeline = new TasksPipeline(
+      1,
+      pollNextTask,
+      jest.fn(async () => none),
+      jest.fn(async () => undefined),
+      60_000,
+      undefined,
+      "pipeline_lost_wakeup",
+    );
+
+    pipeline.triggerLoop();
+    await firstPoll.promise;
+    // the first poll has already started, so it can't see a task scheduled now
+    pipeline.triggerLoop();
+    releaseFirstPoll.resolve();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    expect(pollNextTask).toHaveBeenCalledTimes(2);
+    await pipeline.stop();
+  });
+
+  it("does not inherit the caller AsyncLocalStorage context when triggered", async () => {
+    jest.useRealTimers();
+    const als = new AsyncLocalStorage<{ tx: number }>();
+    const started = createDeferred<void>();
+    const finish = createDeferred<void>();
+    let taskStore: { tx: number } | undefined;
+    const pipeline = new TasksPipeline(
+      1,
+      jest.fn(async () => some(createTask(1))),
+      jest.fn(async () => none),
+      async () => {
+        taskStore = als.getStore();
+        started.resolve();
+        await finish.promise;
+      },
+      100,
+      undefined,
+      "pipeline_als_isolation",
+    );
+
+    als.run({ tx: 1 }, () => pipeline.triggerLoop());
+    await started.promise;
+
+    expect(taskStore).toBeUndefined();
+    finish.resolve();
     await pipeline.stop();
   });
 

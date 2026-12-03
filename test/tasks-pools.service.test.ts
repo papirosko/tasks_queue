@@ -108,6 +108,35 @@ describe("TasksPoolsService", () => {
     expect(taskScheduledSpy).toHaveBeenCalledWith("preview-queue");
   });
 
+  it("does not notify for caller transactions and exposes a queue wake-up", async () => {
+    const dao = {
+      schedule: jest.fn(async () => some(1)),
+      schedulePeriodic: jest.fn(async () => some(2)),
+      nextPending: jest.fn(async () => none),
+      peekNextStartAfter: jest.fn(async () => none),
+    };
+    const service = new TasksPoolsService(dao as any, {} as any, false);
+    service.registerWorker("transactional-queue", new TestWorker());
+    const pools = (service as any).pools;
+    const pool = pools.get(DEFAULT_POOL).getOrElseValue(null);
+    const taskScheduledSpy = jest
+      .spyOn(pool, "taskScheduled")
+      .mockImplementation(() => undefined);
+    const client = {} as any;
+
+    await service.schedule({ queue: "transactional-queue" }, { client });
+
+    expect(dao.schedule).toHaveBeenCalledWith(
+      { queue: "transactional-queue" },
+      expect.any(Date),
+      { client },
+    );
+    expect(taskScheduledSpy).not.toHaveBeenCalled();
+
+    service.notifyQueue("transactional-queue");
+    expect(taskScheduledSpy).toHaveBeenCalledWith("transactional-queue");
+  });
+
   // Expect scheduleAtCron to store a periodic task with cron repeat type.
   it("schedules cron tasks with cron repeat type", async () => {
     const dao = {

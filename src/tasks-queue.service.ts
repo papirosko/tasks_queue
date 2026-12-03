@@ -2,11 +2,12 @@ import { TasksQueueDao } from "./tasks-queue.dao.js";
 import log4js from "log4js";
 import { TasksQueueWorker } from "./tasks-queue.worker.js";
 import { TasksAuxiliaryWorker } from "./tasks-auxiliary-worker.js";
-import { none, Option, some } from "scats";
+import { none, option, Option, some } from "scats";
 import {
   ScheduleCronTaskDetails,
   SchedulePeriodicTaskDetails,
   ScheduleTaskDetails,
+  ScheduleOptions,
   TaskPeriodType,
 } from "./tasks-model.js";
 import { TasksWorker } from "./tasks-worker.js";
@@ -91,11 +92,18 @@ export class TasksQueueService {
    * After successful persistence, the worker loop is nudged to reduce latency.
    *
    * @param task one-time task details
+   * @param options optional caller-owned client for transaction-bound scheduling
    * @returns created task id if insert succeeded, otherwise `none`
    */
-  async schedule(task: ScheduleTaskDetails) {
-    const taskId = await this.tasksQueueDao.schedule(task, this.clock.now());
-    this.taskScheduled(task.queue);
+  async schedule(task: ScheduleTaskDetails, options?: ScheduleOptions) {
+    const now = this.clock.now();
+    const taskId = await option(options).match({
+      some: (value) => this.tasksQueueDao.schedule(task, now, value),
+      none: () => this.tasksQueueDao.schedule(task, now),
+    });
+    if (option(options).flatMap((value) => option(value.client)).isEmpty) {
+      this.taskScheduled(task.queue);
+    }
     return taskId;
   }
 
@@ -106,15 +114,32 @@ export class TasksQueueService {
    * regardless of task processing duration.
    *
    * @param task periodic task details with `period` in milliseconds
+   * @param options optional caller-owned client for transaction-bound scheduling
    * @returns created task id if insert succeeded, otherwise `none`
    */
-  async scheduleAtFixedRate(task: SchedulePeriodicTaskDetails) {
-    const taskId = await this.tasksQueueDao.schedulePeriodic(
-      task,
-      TaskPeriodType.fixed_rate,
-      this.clock.now(),
-    );
-    this.taskScheduled(task.queue);
+  async scheduleAtFixedRate(
+    task: SchedulePeriodicTaskDetails,
+    options?: ScheduleOptions,
+  ) {
+    const now = this.clock.now();
+    const taskId = await option(options).match({
+      some: (value) =>
+        this.tasksQueueDao.schedulePeriodic(
+          task,
+          TaskPeriodType.fixed_rate,
+          now,
+          value,
+        ),
+      none: () =>
+        this.tasksQueueDao.schedulePeriodic(
+          task,
+          TaskPeriodType.fixed_rate,
+          now,
+        ),
+    });
+    if (option(options).flatMap((value) => option(value.client)).isEmpty) {
+      this.taskScheduled(task.queue);
+    }
     return taskId;
   }
 
@@ -125,15 +150,32 @@ export class TasksQueueService {
    * after the current run has finished.
    *
    * @param task periodic task details with `period` in milliseconds
+   * @param options optional caller-owned client for transaction-bound scheduling
    * @returns created task id if insert succeeded, otherwise `none`
    */
-  async scheduleAtFixedDelay(task: SchedulePeriodicTaskDetails) {
-    const taskId = await this.tasksQueueDao.schedulePeriodic(
-      task,
-      TaskPeriodType.fixed_delay,
-      this.clock.now(),
-    );
-    this.taskScheduled(task.queue);
+  async scheduleAtFixedDelay(
+    task: SchedulePeriodicTaskDetails,
+    options?: ScheduleOptions,
+  ) {
+    const now = this.clock.now();
+    const taskId = await option(options).match({
+      some: (value) =>
+        this.tasksQueueDao.schedulePeriodic(
+          task,
+          TaskPeriodType.fixed_delay,
+          now,
+          value,
+        ),
+      none: () =>
+        this.tasksQueueDao.schedulePeriodic(
+          task,
+          TaskPeriodType.fixed_delay,
+          now,
+        ),
+    });
+    if (option(options).flatMap((value) => option(value.client)).isEmpty) {
+      this.taskScheduled(task.queue);
+    }
     return taskId;
   }
 
@@ -148,15 +190,28 @@ export class TasksQueueService {
    * Cron schedule calculations currently use UTC timezone.
    *
    * @param task cron task details including `cronExpression`
+   * @param options optional caller-owned client for transaction-bound scheduling
    * @returns created task id if insert succeeded, otherwise `none`
    */
-  async scheduleAtCron(task: ScheduleCronTaskDetails) {
-    const taskId = await this.tasksQueueDao.schedulePeriodic(
-      task,
-      TaskPeriodType.cron,
-      this.clock.now(),
-    );
-    this.taskScheduled(task.queue);
+  async scheduleAtCron(
+    task: ScheduleCronTaskDetails,
+    options?: ScheduleOptions,
+  ) {
+    const now = this.clock.now();
+    const taskId = await option(options).match({
+      some: (value) =>
+        this.tasksQueueDao.schedulePeriodic(
+          task,
+          TaskPeriodType.cron,
+          now,
+          value,
+        ),
+      none: () =>
+        this.tasksQueueDao.schedulePeriodic(task, TaskPeriodType.cron, now),
+    });
+    if (option(options).flatMap((value) => option(value.client)).isEmpty) {
+      this.taskScheduled(task.queue);
+    }
     return taskId;
   }
 
@@ -168,6 +223,16 @@ export class TasksQueueService {
    */
   taskScheduled(queueName: string): void {
     this.worker.tasksScheduled(queueName);
+  }
+
+  /**
+   * Wake the worker after the transaction that scheduled tasks with `options.client` has committed.
+   * Calling this earlier makes the pool poll before the row is visible and then sleep for `loopInterval`.
+   *
+   * @param queueName queue identifier
+   */
+  notifyQueue(queueName: string): void {
+    this.taskScheduled(queueName);
   }
 
   /**

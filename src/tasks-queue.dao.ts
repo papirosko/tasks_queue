@@ -4,6 +4,7 @@ import type {
   ScheduleCronTaskDetails,
   SchedulePeriodicTaskDetails,
   ScheduleTaskDetails,
+  ScheduleOptions,
   SpawnChildTaskDetails,
 } from "./tasks-model.js";
 import {
@@ -40,7 +41,7 @@ export class TasksQueueDao {
    * @returns created task id if insert succeeded
    */
   private async insertOneTimeTask(
-    cl: PoolClient,
+    cl: pg.ClientBase,
     task: ScheduleTaskDetails,
     parentId?: number,
     now: Date = new Date(),
@@ -84,13 +85,21 @@ export class TasksQueueDao {
   /**
    * Add new task to a queue, that will be executed once upon successful competition.
    * @param task parameters of the new task
+   * @param options optional caller-owned client for transaction-bound scheduling
    * @return the id of the created task
    */
   @Metric()
   async schedule(
     task: ScheduleTaskDetails,
     now: Date = new Date(),
+    options?: ScheduleOptions,
   ): Promise<Option<number>> {
+    const callerClient = option(options).flatMap((value) =>
+      option(value.client),
+    );
+    if (callerClient.isDefined) {
+      return this.insertOneTimeTask(callerClient.get, task, undefined, now);
+    }
     return await this.withClient(async (cl) => {
       return this.insertOneTimeTask(cl, task, undefined, now);
     });
@@ -190,6 +199,7 @@ export class TasksQueueDao {
    *
    * @param task parameters of the periodic task
    * @param periodType repeat type that defines how next execution is calculated
+   * @param options optional caller-owned client for transaction-bound scheduling
    * @return the id of the created task or none if task was not scheduled (e.g. already exists)
    */
   @Metric()
@@ -197,6 +207,7 @@ export class TasksQueueDao {
     task: SchedulePeriodicTaskDetails | ScheduleCronTaskDetails,
     periodType: TaskPeriodType,
     now: Date = new Date(),
+    options?: ScheduleOptions,
   ): Promise<Option<number>> {
     // Build a consistent storage representation before writing to the database.
     // Exactly one of repeat_interval or cron_expression must be set.
@@ -219,7 +230,7 @@ export class TasksQueueDao {
     const replaceExisting = option(task.replaceExisting).getOrElseValue(false);
     const hasExplicitStartAfter = task.startAfter !== undefined;
 
-    return await this.withClient(async (cl) => {
+    const insert = async (cl: pg.ClientBase) => {
       const params = Collection.of<any>(
         task.queue,
         now,
@@ -278,7 +289,13 @@ export class TasksQueueDao {
         replaceExisting ? params.concat(hasExplicitStartAfter) : params,
       );
       return Collection.from(res.rows).headOption.map((r) => r.id as number);
-    });
+    };
+    return option(options)
+      .flatMap((value) => option(value.client))
+      .match({
+        some: (client) => insert(client),
+        none: () => this.withClient(insert),
+      });
   }
 
   /**

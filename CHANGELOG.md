@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.10.0
+
+### Added
+- Added caller-owned PostgreSQL client support for one-time and periodic scheduling, plus public `notifyQueue(...)` wake-up methods.
+
+### Changed
+- Detached pool polling and task callbacks from callers' `AsyncLocalStorage` contexts.
+
+### Fixed
+- Prevented worker tasks scheduled from inside an open caller transaction from silently inheriting that transaction context.
+- Fixed a lost wake-up: `triggerLoop()` called while a polling loop was running was ignored, so a new task could wait for the full `loopInterval`. The running loop now polls once more after it finishes.
+
 ## 1.9.7
 
 ### Added
